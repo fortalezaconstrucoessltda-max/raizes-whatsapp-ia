@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { logger } from '../lib/logger.js';
-import { enviarTexto, normalizarFone, simularDigitando } from '../lib/zapi.js';
+import { enviarTexto, normalizarFone, simularDigitando, alertarGrupo } from '../lib/zapi.js';
 import {
   buscarLeadPorFone, criarLeadWhatsApp, registrarMensagem,
   atualizarEtapa, formatarHistorico,
@@ -18,6 +18,15 @@ export const router = Router();
 const processados = new Set();
 const modoHumano = new Set();
 
+// Fila por número — evita que mensagens do mesmo lead se sobreponham
+const filaProcessando = new Set();
+const filaEspera = new Map(); // fone → última mensagem pendente
+
+// Etapas que disparam alerta para o grupo
+const ETAPAS_ALERTA_GRUPO = new Set(['interessado', 'apresentacao_enviada', 'qualificado', 'reuniao_solicitada']);
+// Controle: evita alertar o grupo várias vezes para o mesmo lead na mesma etapa
+const alertasDisparados = new Map(); // `${fone}:${etapa}` → true
+
 router.post('/', async (req, res) => {
   res.status(200).json({ ok: true });
   const payload = req.body;
@@ -27,7 +36,7 @@ router.post('/', async (req, res) => {
 
     if (payload?.type === 'ConnectionCallback' || payload?.type === 'DisconnectedCallback') {
       if (payload?.type === 'DisconnectedCallback' && process.env.ADMIN_PHONE) {
-        await enviarTexto(process.env.ADMIN_PHONE, '⚠️ *WhatsApp desconectado*\n\nAcesse app.z-api.io para reconectar.');
+        await enviarTexto(process.env.ADMIN_PHONE, '⚠️ WhatsApp desconectado. Acesse app.z-api.io para reconectar.');
       }
       return;
     }
@@ -56,7 +65,7 @@ router.post('/', async (req, res) => {
         const transcricao = await transcreverAudio(audioData.url, audioData.base64);
         if (transcricao) { texto = transcricao; isAudio = true; }
         else {
-          await enviarTexto(fone, 'Recebi seu áudio! Poderia escrever por texto? 🌱');
+          await enviarTexto(fone, 'Recebi seu áudio! Poderia escrever por texto?');
           return;
         }
       }
@@ -69,7 +78,7 @@ router.post('/', async (req, res) => {
       modoHumano.add(fone);
       const lead = await buscarLeadPorFone(fone);
       if (lead) await atualizarEtapa(lead.id, 'perdido', { opt_out: true });
-      await enviarTexto(fone, 'Entendido. Não enviaremos mais mensagens. 🌱');
+      await enviarTexto(fone, 'Entendido, não mandaremos mais mensagens.');
       return;
     }
 
@@ -78,74 +87,117 @@ router.post('/', async (req, res) => {
       modoHumano.add(fone);
       const lead = await buscarLeadPorFone(fone);
       if (lead) await atualizarEtapa(lead.id, 'reuniao_solicitada', { agente_atual: 'humano' });
-      await enviarTexto(fone, 'Claro! Nossa equipe vai falar com você em breve.\n\nContato direto: +55 95 99135-1787 🤝');
+      await enviarTexto(fone, 'Claro, já aviso a equipe. Em breve alguém fala contigo pelo +55 71 99657-8028');
       if (process.env.ADMIN_PHONE) {
-        await enviarTexto(process.env.ADMIN_PHONE, `🚨 *Atendimento humano solicitado*\n\nLead: ${nomeWpp || fone}\nFone: ${fone}\nMensagem: "${texto}"`);
+        await enviarTexto(process.env.ADMIN_PHONE, `🚨 Atendimento humano solicitado\n\nLead: ${nomeWpp || fone}\nFone: ${fone}\nMensagem: "${texto}"`);
       }
       return;
     }
 
     if (modoHumano.has(fone)) return;
 
-    // Busca lead — isNovoLead é TRUE apenas na primeira mensagem de sempre
-    let lead = await buscarLeadPorFone(fone);
-    const isNovoLead = !lead;
-
-    const idioma = lead?.idioma ? lead.idioma : await detectarIdioma(texto);
-
-    if (!lead) {
-      lead = await criarLeadWhatsApp({ fone, nome: nomeWpp, mensagem: texto, idioma, afiliadoCodigo: null });
-    } else {
-      const extras = {};
-      if (!lead.idioma && idioma) extras.idioma = idioma;
-      if (nomeWpp && (!lead.nome || lead.nome === 'Desconhecido')) { extras.nome = nomeWpp; lead.nome = nomeWpp; }
-      if (isAudio) extras.audio_transcrito = true;
-      await registrarMensagem(lead.id, 'recebida', texto, Object.keys(extras).length ? extras : undefined);
-    }
-
-    if (!lead) { logger.error('[WEBHOOK] lead não encontrado', { fone }); return; }
-
-    if (idioma && !lead.idioma) lead.idioma = idioma;
-    lead._isNovo = isNovoLead; // flag usada pelos agentes para saber se cumprimentar
-
-    const historico = formatarHistorico(lead.historico);
-    const agente = rotearAgente(lead);
-    logger.info('[WEBHOOK] roteando', { fone, agente, isNovoLead, idioma });
-
-    let systemPrompt;
-    if (agente === 'closer')         systemPrompt = promptCloser(lead, historico, texto);
-    else if (agente === 'consultor') systemPrompt = promptConsultor(lead, historico, texto);
-    else                             systemPrompt = promptSDR(lead, historico, texto);
-
-    const respostaRaw = await chamarClaude(systemPrompt, texto);
-    if (!respostaRaw) {
-      await enviarTexto(fone, 'Desculpe, problema técnico. Nossa equipe entrará em contato. 🌱');
+    // Fila por número: se já está processando esse lead, guarda a última mensagem e sai
+    if (filaProcessando.has(fone)) {
+      filaEspera.set(fone, { texto, nomeWpp, isAudio, payload });
+      logger.debug('[WEBHOOK] mensagem enfileirada', { fone });
       return;
     }
 
-    const crm = extrairCRM(respostaRaw);
-    const resumoEquipe = extrairResumoEquipe(respostaRaw);
-    const resposta = limparResposta(respostaRaw);
-
-    await simularDigitando(fone, resposta);
-    await enviarTexto(fone, resposta);
-
-    const extrasLead = { agente_atual: agente };
-    if (crm?.etapa) extrasLead.etapa_funil = crm.etapa;
-    if (crm?.perfil) extrasLead.perfil_interesse = crm.perfil;
-    if (idioma) extrasLead.idioma = idioma;
-    await registrarMensagem(lead.id, 'enviada', resposta, extrasLead);
-
-    if (resumoEquipe && process.env.ADMIN_PHONE) {
-      await enviarTexto(process.env.ADMIN_PHONE, `🌍 *Lead internacional — ${idioma?.toUpperCase()}*\n\n${resumoEquipe}`);
+    filaProcessando.add(fone);
+    try {
+      await processarMensagem(fone, nomeWpp, texto, isAudio);
+    } finally {
+      filaProcessando.delete(fone);
+      // Se chegou nova mensagem enquanto processava, processa agora
+      const pendente = filaEspera.get(fone);
+      if (pendente) {
+        filaEspera.delete(fone);
+        setImmediate(() => {
+          filaProcessando.add(fone);
+          processarMensagem(fone, pendente.nomeWpp, pendente.texto, pendente.isAudio)
+            .catch(e => logger.error('[WEBHOOK] erro na fila pendente', e.message))
+            .finally(() => filaProcessando.delete(fone));
+        });
+      }
     }
-
-    monitorarSupervisor(lead, historico + `\n[lead]: ${texto}\n[raizes]: ${resposta}`).catch(() => {});
 
   } catch (e) {
     logger.error('[WEBHOOK] erro não tratado', e.message);
   }
 });
+
+async function processarMensagem(fone, nomeWpp, texto, isAudio) {
+  // Busca lead — isNovoLead é TRUE apenas na primeira mensagem de sempre
+  let lead = await buscarLeadPorFone(fone);
+  const isNovoLead = !lead;
+
+  const idioma = lead?.idioma ? lead.idioma : await detectarIdioma(texto);
+
+  if (!lead) {
+    lead = await criarLeadWhatsApp({ fone, nome: nomeWpp, mensagem: texto, idioma, afiliadoCodigo: null });
+  } else {
+    const extras = {};
+    if (!lead.idioma && idioma) extras.idioma = idioma;
+    if (nomeWpp && (!lead.nome || lead.nome === 'Desconhecido')) { extras.nome = nomeWpp; lead.nome = nomeWpp; }
+    if (isAudio) extras.audio_transcrito = true;
+    await registrarMensagem(lead.id, 'recebida', texto, Object.keys(extras).length ? extras : undefined);
+  }
+
+  if (!lead) { logger.error('[WEBHOOK] lead não encontrado', { fone }); return; }
+
+  if (idioma && !lead.idioma) lead.idioma = idioma;
+  lead._isNovo = isNovoLead;
+
+  const historico = formatarHistorico(lead.historico);
+  const agente = rotearAgente(lead);
+  logger.info('[WEBHOOK] roteando', { fone, agente, isNovoLead, idioma });
+
+  let systemPrompt;
+  if (agente === 'closer')         systemPrompt = promptCloser(lead, historico, texto);
+  else if (agente === 'consultor') systemPrompt = promptConsultor(lead, historico, texto);
+  else                             systemPrompt = promptSDR(lead, historico, texto);
+
+  const respostaRaw = await chamarClaude(systemPrompt, texto);
+  if (!respostaRaw) {
+    await enviarTexto(fone, 'Desculpe, problema técnico. Nossa equipe entra em contato em breve.');
+    return;
+  }
+
+  const crm = extrairCRM(respostaRaw);
+  const resumoEquipe = extrairResumoEquipe(respostaRaw);
+  const resposta = limparResposta(respostaRaw);
+
+  await simularDigitando(fone, resposta);
+  await enviarTexto(fone, resposta);
+
+  const extrasLead = { agente_atual: agente };
+  if (crm?.etapa) extrasLead.etapa_funil = crm.etapa;
+  if (crm?.perfil) extrasLead.perfil_interesse = crm.perfil;
+  if (idioma) extrasLead.idioma = idioma;
+  await registrarMensagem(lead.id, 'enviada', resposta, extrasLead);
+
+  // Alerta grupo quando lead chega numa etapa de interesse real
+  const etapaAtual = crm?.etapa || lead.etapa_funil;
+  if (etapaAtual && ETAPAS_ALERTA_GRUPO.has(etapaAtual)) {
+    const chaveAlerta = `${fone}:${etapaAtual}`;
+    if (!alertasDisparados.has(chaveAlerta) && process.env.GRUPO_ALERTAS_ID) {
+      alertasDisparados.set(chaveAlerta, true);
+      if (alertasDisparados.size > 1000) {
+        const iter = alertasDisparados.keys();
+        for (let i = 0; i < 200; i++) alertasDisparados.delete(iter.next().value);
+      }
+      const nomeExibir = lead.nome && lead.nome !== 'Desconhecido' ? lead.nome : fone;
+      const msgGrupo = `🔥 Lead quente — ${etapaAtual.replace('_', ' ')}\n\nNome: ${nomeExibir}\nFone: ${fone}\nAgente: ${agente}\n\nÚltima mensagem: "${texto.slice(0, 120)}"`;
+      alertarGrupo(process.env.GRUPO_ALERTAS_ID, msgGrupo).catch(() => {});
+    }
+  }
+
+  if (resumoEquipe && process.env.ADMIN_PHONE) {
+    await enviarTexto(process.env.ADMIN_PHONE, `🌍 Lead internacional — ${idioma?.toUpperCase()}\n\n${resumoEquipe}`);
+  }
+
+  monitorarSupervisor(lead, historico + `\n[lead]: ${texto}\n[raizes]: ${resposta}`).catch(() => {});
+}
 
 router.post('/controle', (req, res) => {
   const { acao, fone, secret } = req.body;
