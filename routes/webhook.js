@@ -8,6 +8,7 @@ import {
 import {
   promptSDR, promptConsultor, promptCloser, promptSupervisor,
   rotearAgente, extrairCRM, limparResposta, extrairResumoEquipe,
+  promptAdmin,
 } from '../lib/agentes.js';
 import { chamarClaude } from '../lib/ia.js';
 import { detectarIdioma } from '../lib/idioma.js';
@@ -66,13 +67,19 @@ router.post('/', async (req, res) => {
     const nomeWpp = payload.senderName || payload.chatName || '';
     if (!fone) return;
 
-    // Admins não são tratados como leads — mas Leonardo pode responder dúvidas do agente
+    // Admins entram em modo interno — não são leads
     const adminPhones = (process.env.ADMIN_PHONES || '').split(',').map(n => normalizarFone(n.trim())).filter(Boolean);
     if (adminPhones.includes(fone)) {
+      const msgAdmin = payload.text?.message || payload.caption || '';
+      if (!msgAdmin) return;
       const leonardoPhone = normalizarFone(process.env.LEONARDO_PHONE || '559191301787');
-      if (fone === leonardoPhone) {
-        await processarRespostaLeonardo(fone, payload.text?.message || payload.caption || '');
+      // Leonardo: verifica primeiro se tem dúvida pendente para repassar ao lead
+      if (fone === leonardoPhone && duvidasPendentes.size > 0) {
+        await processarRespostaLeonardo(fone, msgAdmin);
+        return;
       }
+      // Qualquer admin: modo conversa interna com o agente
+      setImmediate(() => processarMensagemAdmin(fone, nomeWpp, msgAdmin).catch(() => {}));
       return;
     }
 
@@ -250,6 +257,62 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
   }
 
   monitorarSupervisor(lead, historico + `\n[lead]: ${texto}\n[raizes]: ${resposta}`).catch(() => {});
+}
+
+const mapaNomesAdmin = {
+  '559184967330':  'Khimberly',
+  '559191301787':  'Leonardo',
+  '5519988484000': 'Júnior',
+  '595974130666':  'Júnior (RDM)',
+  '5571996578028': 'Admin',
+};
+
+async function processarMensagemAdmin(fone, nomeWpp, texto) {
+  const nomeAdmin = mapaNomesAdmin[fone] || nomeWpp || 'Admin';
+  logger.info('[WEBHOOK] mensagem de admin', { fone, nomeAdmin, texto: texto.slice(0, 80) });
+
+  // Comandos diretos (sem IA)
+  const cmd = texto.trim().toLowerCase();
+
+  if (cmd.startsWith('pausar ')) {
+    const alvo = normalizarFone(cmd.replace('pausar ', '').trim());
+    modoHumano.add(alvo);
+    await enviarTexto(fone, `✅ IA pausada para ${alvo}. Manda "retomar ${alvo}" quando quiser reativar.`);
+    return;
+  }
+  if (cmd.startsWith('retomar ')) {
+    const alvo = normalizarFone(cmd.replace('retomar ', '').trim());
+    modoHumano.delete(alvo);
+    await enviarTexto(fone, `✅ IA reativada para ${alvo}.`);
+    return;
+  }
+  if (cmd === 'status' || cmd === 'oi' || cmd === 'olá' || cmd === 'ola') {
+    const pausados = [...modoHumano];
+    const msg = pausados.length
+      ? `🤖 Agente online.\n\nLeads com IA pausada (${pausados.length}):\n${pausados.map(n => `• wa.me/${n}`).join('\n')}`
+      : `🤖 Agente online. Nenhum lead com IA pausada.`;
+    await enviarTexto(fone, msg);
+    return;
+  }
+
+  // Busca contexto rápido do CRM para embasar a resposta
+  let contextoLeads = 'CRM indisponível no momento.';
+  try {
+    const { base44 } = await import('../lib/base44.js');
+    const leads = await base44.Lead.list({ limit: 20 });
+    const lista = Array.isArray(leads) ? leads : (leads?.items ?? []);
+    const resumo = lista.slice(0, 10).map(l =>
+      `• ${l.nome} (${l.whatsapp || 'sem fone'}) — ${l.status} / ${l.etapa_funil || 'novo'} ${l.valor_interesse ? '— ' + l.valor_interesse : ''}`
+    ).join('\n');
+    contextoLeads = `Últimos ${Math.min(lista.length, 10)} leads:\n${resumo}`;
+  } catch { /* silencioso */ }
+
+  const sp = promptAdmin(nomeAdmin, contextoLeads, texto);
+  const resposta = await chamarClaude(sp, texto);
+  if (resposta) {
+    await simularDigitando(fone, resposta);
+    await enviarTexto(fone, resposta);
+  }
 }
 
 router.post('/controle', (req, res) => {
