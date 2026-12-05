@@ -66,6 +66,16 @@ router.post('/', async (req, res) => {
     const nomeWpp = payload.senderName || payload.chatName || '';
     if (!fone) return;
 
+    // Admins não são tratados como leads — mas Leonardo pode responder dúvidas do agente
+    const adminPhones = (process.env.ADMIN_PHONES || '').split(',').map(n => normalizarFone(n.trim())).filter(Boolean);
+    if (adminPhones.includes(fone)) {
+      const leonardoPhone = normalizarFone(process.env.LEONARDO_PHONE || '559191301787');
+      if (fone === leonardoPhone) {
+        await processarRespostaLeonardo(fone, payload.text?.message || payload.caption || '');
+      }
+      return;
+    }
+
     let texto = payload.text?.message || payload.caption || '';
     let isAudio = false;
 
@@ -207,9 +217,10 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
   // Encaminha dúvida para o Leonardo quando o agente não sabe responder
   if (crm?.proximo_agente === 'consulta_leonardo' && crm?.duvida) {
     const nomeExibir = lead.nome && lead.nome !== 'Desconhecido' ? lead.nome : fone;
-    const leonardoPhone = process.env.LEONARDO_PHONE || '5591913017870';
-    const msgLeonardo = `❓ Dúvida pra você — lead perguntou isso\n\nLead: ${nomeExibir}\nFone: wa.me/${fone}\n\n"${crm.duvida}"\n\nResponde aqui quando souber. Repasso pro agente aprender.`;
+    const leonardoPhone = normalizarFone(process.env.LEONARDO_PHONE || '559191301787');
+    const msgLeonardo = `❓ Dúvida pra você — lead perguntou isso\n\nLead: ${nomeExibir}\nFone: wa.me/${fone}\n\n"${crm.duvida}"\n\nResponde aqui quando souber. Repasso direto pro lead.`;
     enviarTexto(leonardoPhone, msgLeonardo).catch(() => {});
+    registrarDuvidaParaLeonardo(fone, lead.id, crm.duvida);
     logger.info('[WEBHOOK] dúvida encaminhada para Leonardo', { fone, duvida: crm.duvida });
   }
 
@@ -263,4 +274,52 @@ async function monitorarSupervisor(lead, historico) {
       );
     }
   } catch { /* não era JSON */ }
+}
+
+// Mapa: fone_lead → { leadId, duvida } — guarda dúvidas pendentes aguardando Leonardo
+const duvidasPendentes = new Map();
+
+/**
+ * Quando o agente não sabe responder, registra a dúvida e pede para o Leonardo.
+ * Chamado de dentro de processarMensagem via crm.proximo_agente === 'consulta_leonardo'.
+ */
+export function registrarDuvidaParaLeonardo(foneLead, leadId, duvida) {
+  duvidasPendentes.set(foneLead, { leadId, duvida, ts: Date.now() });
+  // limpa entradas com mais de 24h
+  for (const [k, v] of duvidasPendentes) {
+    if (Date.now() - v.ts > 86_400_000) duvidasPendentes.delete(k);
+  }
+}
+
+/**
+ * Leonardo respondeu — encontra o lead certo e repassa a resposta.
+ * Formato esperado de Leonardo: pode ser livre; o agente usa a resposta como contexto.
+ */
+async function processarRespostaLeonardo(fone, texto) {
+  if (!texto) return;
+  logger.info('[WEBHOOK] resposta do Leonardo recebida', { texto: texto.slice(0, 100) });
+
+  // Encontra a dúvida mais recente pendente (última enviada)
+  let alvo = null;
+  let foneLead = null;
+  for (const [k, v] of duvidasPendentes) {
+    if (!alvo || v.ts > alvo.ts) { alvo = v; foneLead = k; }
+  }
+
+  if (!alvo) {
+    // Sem dúvida pendente — Leonardo está mandando recado avulso, loga e ignora
+    logger.info('[WEBHOOK] Leonardo sem dúvida pendente associada');
+    return;
+  }
+
+  duvidasPendentes.delete(foneLead);
+
+  // Repassa a resposta do Leonardo ao lead como mensagem do agente
+  try {
+    await registrarMensagem(alvo.leadId, 'enviada', `[Leonardo]: ${texto}`);
+    await enviarTexto(foneLead, texto);
+    logger.info('[WEBHOOK] resposta do Leonardo repassada ao lead', { foneLead });
+  } catch (e) {
+    logger.error('[WEBHOOK] erro ao repassar resposta do Leonardo', e.message);
+  }
 }
