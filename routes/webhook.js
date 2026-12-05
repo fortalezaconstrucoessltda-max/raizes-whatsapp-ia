@@ -164,6 +164,18 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
   if (idioma && !lead.idioma) lead.idioma = idioma;
   lead._isNovo = isNovoLead;
 
+  // Se o lead já foi atendido por humano (campo persistido no CRM), a IA não entra
+  if (lead.agente_atual === 'humano') {
+    logger.info('[WEBHOOK] lead em atendimento humano — IA pausada', { fone });
+    if (process.env.ADMIN_PHONE) {
+      const nomeExibir = lead.nome && lead.nome !== 'Desconhecido' ? lead.nome : fone;
+      enviarTexto(process.env.ADMIN_PHONE,
+        `💬 Mensagem de lead em atendimento humano\n\nLead: ${nomeExibir}\nFone: wa.me/${fone}\n\n"${texto.slice(0, 200)}"`
+      ).catch(() => {});
+    }
+    return;
+  }
+
   const historico = formatarHistorico(lead.historico);
   const agente = rotearAgente(lead);
   logger.info('[WEBHOOK] roteando', { fone, agente, isNovoLead, idioma });
