@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { logger } from '../lib/logger.js';
-import { enviarTexto, normalizarFone, simularDigitando } from '../lib/zapi.js';
+import { enviarTexto, normalizarFone, simularDigitando, salvarContato } from '../lib/zapi.js';
 import {
   buscarLeadPorFone, criarLeadWhatsApp, registrarMensagem,
   atualizarEtapa, formatarHistorico,
@@ -145,6 +145,8 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
 
   if (!lead) {
     lead = await criarLeadWhatsApp({ fone, nome: nomeWpp, mensagem: texto, idioma, afiliadoCodigo: null });
+    // Salva o nome do contato na agenda do WhatsApp para identificação futura
+    if (lead && nomeWpp) salvarContato(fone, nomeWpp).catch(() => {});
   } else {
     const extras = {};
     if (!lead.idioma && idioma) extras.idioma = idioma;
@@ -153,7 +155,11 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
     await registrarMensagem(lead.id, 'recebida', texto, Object.keys(extras).length ? extras : undefined);
   }
 
-  if (!lead) { logger.error('[WEBHOOK] lead não encontrado', { fone }); return; }
+  if (!lead) {
+    logger.error('[WEBHOOK] lead não encontrado', { fone });
+    await enviarTexto(fone, 'Olá! Recebemos sua mensagem. Um momento, já te atendo. 🌱');
+    return;
+  }
 
   if (idioma && !lead.idioma) lead.idioma = idioma;
   lead._isNovo = isNovoLead;
