@@ -186,6 +186,15 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
   if (idioma) extrasLead.idioma = idioma;
   await registrarMensagem(lead.id, 'enviada', resposta, extrasLead);
 
+  // Encaminha dúvida para o Leonardo quando o agente não sabe responder
+  if (crm?.proximo_agente === 'consulta_leonardo' && crm?.duvida) {
+    const nomeExibir = lead.nome && lead.nome !== 'Desconhecido' ? lead.nome : fone;
+    const leonardoPhone = process.env.LEONARDO_PHONE || '5591913017870';
+    const msgLeonardo = `❓ Dúvida do lead — preciso de resposta\n\nLead: ${nomeExibir}\nFone: wa.me/${fone}\n\nPergunta:\n"${crm.duvida}"\n\nResponda aqui quando souber. Assim que você me passar a informação eu atualizo o agente.`;
+    enviarTexto(leonardoPhone, msgLeonardo).catch(() => {});
+    logger.info('[WEBHOOK] dúvida encaminhada para Leonardo', { fone, duvida: crm.duvida });
+  }
+
   // Alerta diretoria quando lead demonstra interesse real
   const etapaAtual = crm?.etapa || lead.etapa_funil;
   if (etapaAtual && ETAPAS_ALERTA.has(etapaAtual)) {
