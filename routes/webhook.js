@@ -190,7 +190,7 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
   if (crm?.proximo_agente === 'consulta_leonardo' && crm?.duvida) {
     const nomeExibir = lead.nome && lead.nome !== 'Desconhecido' ? lead.nome : fone;
     const leonardoPhone = process.env.LEONARDO_PHONE || '5591913017870';
-    const msgLeonardo = `❓ Dúvida do lead — preciso de resposta\n\nLead: ${nomeExibir}\nFone: wa.me/${fone}\n\nPergunta:\n"${crm.duvida}"\n\nResponda aqui quando souber. Assim que você me passar a informação eu atualizo o agente.`;
+    const msgLeonardo = `❓ Dúvida pra você — lead perguntou isso\n\nLead: ${nomeExibir}\nFone: wa.me/${fone}\n\n"${crm.duvida}"\n\nResponde aqui quando souber. Repasso pro agente aprender.`;
     enviarTexto(leonardoPhone, msgLeonardo).catch(() => {});
     logger.info('[WEBHOOK] dúvida encaminhada para Leonardo', { fone, duvida: crm.duvida });
   }
