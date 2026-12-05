@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { logger } from '../lib/logger.js';
-import { enviarTexto, normalizarFone, simularDigitando, alertarGrupo } from '../lib/zapi.js';
+import { enviarTexto, normalizarFone, simularDigitando } from '../lib/zapi.js';
 import {
   buscarLeadPorFone, criarLeadWhatsApp, registrarMensagem,
   atualizarEtapa, formatarHistorico,
@@ -22,9 +22,19 @@ const modoHumano = new Set();
 const filaProcessando = new Set();
 const filaEspera = new Map(); // fone → última mensagem pendente
 
-// Etapas que disparam alerta para o grupo
-const ETAPAS_ALERTA_GRUPO = new Set(['interessado', 'apresentacao_enviada', 'qualificado', 'reuniao_solicitada']);
-// Controle: evita alertar o grupo várias vezes para o mesmo lead na mesma etapa
+// Números que recebem alerta quando lead demonstra interesse real
+// Env var ALERT_PHONES: números separados por vírgula (ex: "5591...,5519...,5591...")
+// Fallback hardcoded com os números da diretoria
+function getAlertPhones() {
+  if (process.env.ALERT_PHONES) {
+    return process.env.ALERT_PHONES.split(',').map(n => n.trim()).filter(Boolean);
+  }
+  return ['5591849673300', '5519988484000', '5591913017870'];
+}
+
+// Etapas que disparam alerta para a diretoria
+const ETAPAS_ALERTA = new Set(['interessado', 'apresentacao_enviada', 'qualificado', 'reuniao_solicitada']);
+// Controle: evita alertar várias vezes o mesmo lead na mesma etapa
 const alertasDisparados = new Map(); // `${fone}:${etapa}` → true
 
 router.post('/', async (req, res) => {
@@ -176,19 +186,24 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
   if (idioma) extrasLead.idioma = idioma;
   await registrarMensagem(lead.id, 'enviada', resposta, extrasLead);
 
-  // Alerta grupo quando lead chega numa etapa de interesse real
+  // Alerta diretoria quando lead demonstra interesse real
   const etapaAtual = crm?.etapa || lead.etapa_funil;
-  if (etapaAtual && ETAPAS_ALERTA_GRUPO.has(etapaAtual)) {
+  if (etapaAtual && ETAPAS_ALERTA.has(etapaAtual)) {
     const chaveAlerta = `${fone}:${etapaAtual}`;
-    if (!alertasDisparados.has(chaveAlerta) && process.env.GRUPO_ALERTAS_ID) {
+    if (!alertasDisparados.has(chaveAlerta)) {
       alertasDisparados.set(chaveAlerta, true);
       if (alertasDisparados.size > 1000) {
         const iter = alertasDisparados.keys();
         for (let i = 0; i < 200; i++) alertasDisparados.delete(iter.next().value);
       }
       const nomeExibir = lead.nome && lead.nome !== 'Desconhecido' ? lead.nome : fone;
-      const msgGrupo = `🔥 Lead quente — ${etapaAtual.replace('_', ' ')}\n\nNome: ${nomeExibir}\nFone: ${fone}\nAgente: ${agente}\n\nÚltima mensagem: "${texto.slice(0, 120)}"`;
-      alertarGrupo(process.env.GRUPO_ALERTAS_ID, msgGrupo).catch(() => {});
+      const label = etapaAtual === 'qualificado' ? '🔥 Lead quente' :
+                    etapaAtual === 'reuniao_solicitada' ? '🤝 Quer falar com a equipe' :
+                    etapaAtual === 'apresentacao_enviada' ? '👀 Viu a apresentação' :
+                    '✅ Lead interessado';
+      const msgAlerta = `${label}\n\nNome: ${nomeExibir}\nFone: wa.me/${fone}\nEtapa: ${etapaAtual.replace(/_/g, ' ')}\n\nÚltima mensagem:\n"${texto.slice(0, 200)}"`;
+      const phones = getAlertPhones();
+      phones.forEach(p => enviarTexto(p, msgAlerta).catch(() => {}));
     }
   }
 
