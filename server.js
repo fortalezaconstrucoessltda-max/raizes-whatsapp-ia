@@ -189,6 +189,38 @@ async function bootstrap() {
     }
   });
 
+  // Exporta todos os leads com WhatsApp como arquivo .vcf — abre no celular e importa tudo
+  app.get('/contacts/export.vcf', authAdmin, async (_req, res) => {
+    try {
+      const leads = await base44.Lead.list({ limit: 500 });
+      const lista = Array.isArray(leads) ? leads : (leads?.items ?? []);
+      const comFone = lista.filter(l => l.whatsapp && l.nome && l.nome !== 'Desconhecido' && l.nome !== 'TESTE');
+
+      const vcf = comFone.map(l => {
+        const fone = l.whatsapp.replace(/\D/g, '');
+        const nome = l.nome.trim();
+        const partes = nome.split(/\s+/);
+        const primeiro = partes[0] || nome;
+        const resto = partes.slice(1).join(' ');
+        return [
+          'BEGIN:VCARD',
+          'VERSION:3.0',
+          `FN:${nome}`,
+          `N:${resto};${primeiro};;;`,
+          `TEL;TYPE=CELL:+${fone}`,
+          `NOTE:Lead Raízes do Etanol${l.valor_interesse ? ' — ' + l.valor_interesse : ''}${l.origem ? ' — ' + l.origem : ''}`,
+          'END:VCARD',
+        ].join('\r\n');
+      }).join('\r\n');
+
+      res.setHeader('Content-Type', 'text/vcard; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="leads-raizes.vcf"');
+      res.send(vcf);
+    } catch (e) {
+      res.status(500).json({ erro: e.message });
+    }
+  });
+
   app.get('/admin/leads/sem-resposta', authAdmin, async (req, res) => {
     const horas = parseInt(req.query.horas || '24', 10);
     try {
