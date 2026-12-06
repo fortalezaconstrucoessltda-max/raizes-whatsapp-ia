@@ -30,7 +30,7 @@ function getAlertPhones() {
   if (process.env.ALERT_PHONES) {
     return process.env.ALERT_PHONES.split(',').map(n => n.trim()).filter(Boolean);
   }
-  return ['5591849673300', '5519988484000', '5591913017870'];
+  return ['559184967330', '559191301787', '5519988484000', '595974130666'];
 }
 
 // Etapas que disparam alerta para a diretoria
@@ -68,7 +68,8 @@ router.post('/', async (req, res) => {
     if (!fone) return;
 
     // Admins entram em modo interno — não são leads
-    const adminPhones = (process.env.ADMIN_PHONES || '').split(',').map(n => normalizarFone(n.trim())).filter(Boolean);
+    const adminPhonesRaw = process.env.ADMIN_PHONES || '559184967330,559191301787,5519988484000,595974130666,5571996578028';
+    const adminPhones = adminPhonesRaw.split(',').map(n => normalizarFone(n.trim())).filter(Boolean);
     if (adminPhones.includes(fone)) {
       const msgAdmin = payload.text?.message || payload.caption || '';
       if (!msgAdmin) return;
