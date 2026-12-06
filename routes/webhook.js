@@ -331,10 +331,13 @@ async function monitorarSupervisor(lead, historico) {
   if (!raw) return;
   try {
     const diag = JSON.parse(raw.replace(/```json|```/g, '').trim());
-    if (diag.alerta && diag.urgencia === 'alta' && process.env.ADMIN_PHONE) {
-      await enviarTexto(process.env.ADMIN_PHONE,
-        `⚡ *Supervisor — Alerta ALTA*\n\nLead: ${lead.nome} (${lead.whatsapp})\nTipo: ${diag.tipo_alerta}\n${diag.descricao}\n\nAção: ${diag.acao_recomendada}`
-      );
+    if (diag.alerta && diag.urgencia === 'alta') {
+      const msgAlerta = `⚡ *Supervisor — Alerta ALTA*\n\nLead: ${lead.nome} (${lead.whatsapp})\nTipo: ${diag.tipo_alerta}\n${diag.descricao}\n\nAção: ${diag.acao_recomendada}`;
+      const destinos = new Set(getAlertPhones());
+      if (process.env.ADMIN_PHONE) destinos.add(process.env.ADMIN_PHONE);
+      for (const dest of destinos) {
+        await enviarTexto(dest, msgAlerta).catch(() => {});
+      }
     }
   } catch { /* não era JSON */ }
 }
