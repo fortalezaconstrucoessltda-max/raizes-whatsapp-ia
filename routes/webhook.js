@@ -100,6 +100,59 @@ function detectarObjecaoGolpe(texto) {
 }
 
 /**
+ * Detecta intenção de buscar emprego / trabalho.
+ */
+function detectarIntencaoEmprego(texto) {
+  return /\b(emprego|trabalho|trabalhar|vaga|vagas|contratando|contrata[çc][aã]o|quero trabalhar|preciso trabalhar|quero ganhar|ganhar dinheiro|me contratar|como trabalhar|oportunidade de trabalho|como participar como|ser afiliado|programa de afiliado|quero ser afiliado|indicar pessoas|como indicar)\b/i.test(texto)
+    && !/\b(aportar|investir|participar|parceiro|r\$|reais)\b/i.test(texto);
+}
+
+/**
+ * Detecta intenção de construir / montar usina própria.
+ */
+function detectarIntencaoConstrucaoUsina(texto) {
+  return /\b(construir usina|montar usina|construção de usina|montagem de usina|quanto custa (uma |uma )?usina|voc[eê]s constroem|voc[eê]s montam|constroem usina|montam usina|usina pr[oó]pria|minha (pr[oó]pria )?usina|quero (montar|construir|ter) (uma |minha )?usina|pre[çc]o (da |de |pra )?usina|custo (da |de |pra )?usina)\b/i.test(texto);
+}
+
+/**
+ * Resposta para quem quer trabalhar / ser afiliado.
+ */
+function respostaAfiliado(nome) {
+  const n = nome && nome !== 'Desconhecido' ? nome.split(' ')[0] + ', ' : '';
+  return `${n}entendo! Nesse caso, temos uma oportunidade que pode ser perfeita pra você — nosso Programa de Afiliados da Raízes do Etanol.
+
+Funciona assim: você não precisa ter dinheiro para aportar. Você indica pessoas para participar do projeto, e quando elas aportam, *você ganha 5% do valor captado* — com contrato garantindo.
+
+📌 Exemplo prático:
+Você indicou alguém que aportou R$100.000 → você ganha R$5.000.
+
+E tem mais: se você trouxer outro captador (afiliado), você ganha *1% adicional* sobre tudo que ele captar também. É um segundo nível de ganho.
+
+Tudo formalizado com contrato de afiliado — você tem garantia por escrito.
+
+Você tem interesse em saber mais sobre como funciona esse programa?`;
+}
+
+/**
+ * Resposta para quem quer construir / montar usina própria.
+ */
+function respostaConstrucaoUsina(nome) {
+  const n = nome && nome !== 'Desconhecido' ? nome.split(' ')[0] + ', ' : '';
+  return `${n}a Raízes do Etanol não constrói usinas para terceiros — mas posso compartilhar algo que pode ser muito valioso pra você.
+
+O custo médio de mercado para montar uma usina é de *R$1.300.000 por cada 1.000 litros/dia de capacidade*. A Raízes do Etanol, depois de muitos anos de operação, aprendizado — e erros que nos custaram caro no começo — chegou a um custo de *R$600 por cada 1.000 litros/dia*. Uma diferença enorme.
+
+Essa economicidade só foi possível porque erramos, ajustamos, e hoje sabemos exatamente o que funciona: quais fornecedores, quais equipamentos, como operar. Foram investimentos e prejuízos que viraram conhecimento.
+
+💡 O que proponho:
+Se você participa como parceiro da Raízes agora — com aporte a partir de R$1.000 — você passa a ter acesso a toda essa cadeia: fornecedores, operação real, comportamento da usina. Quando for montar a sua própria, você vai com tudo isso na mão e evita cometer os mesmos erros que nós cometemos.
+
+E podemos até ser *parceiros na sua usina* no futuro, dependendo de como evoluir o relacionamento.
+
+Você quer conhecer melhor como funciona essa participação?`;
+}
+
+/**
  * Gera resposta humanizada de quebra de objeção para acusação de golpe.
  */
 function respostaQuebraObjecao(nome) {
@@ -194,6 +247,30 @@ router.post('/', async (req, res) => {
       if (process.env.ADMIN_PHONE) {
         await enviarTexto(process.env.ADMIN_PHONE, `🚨 Atendimento humano solicitado\n\nLead: ${nomeWpp || fone}\nFone: ${fone}\nMensagem: "${texto}"`);
       }
+      return;
+    }
+
+    // Intenção de emprego / afiliado
+    if (detectarIntencaoEmprego(texto)) {
+      const leadEmp = await buscarLeadPorFone(fone);
+      const nomeEmp = leadEmp?.nome && leadEmp.nome !== 'Desconhecido' ? leadEmp.nome : nomeWpp;
+      const msgEmp = respostaAfiliado(nomeEmp);
+      await simularDigitando(fone, msgEmp);
+      await enviarTexto(fone, msgEmp);
+      if (leadEmp) await registrarMensagem(leadEmp.id, 'enviada', msgEmp, { tipo: 'afiliado_detectado' });
+      logger.info('[WEBHOOK] módulo afiliado ativado', { fone });
+      return;
+    }
+
+    // Intenção de construir / montar usina própria
+    if (detectarIntencaoConstrucaoUsina(texto)) {
+      const leadUsina = await buscarLeadPorFone(fone);
+      const nomeUsina = leadUsina?.nome && leadUsina.nome !== 'Desconhecido' ? leadUsina.nome : nomeWpp;
+      const msgUsina = respostaConstrucaoUsina(nomeUsina);
+      await simularDigitando(fone, msgUsina);
+      await enviarTexto(fone, msgUsina);
+      if (leadUsina) await registrarMensagem(leadUsina.id, 'enviada', msgUsina, { tipo: 'usina_detectada' });
+      logger.info('[WEBHOOK] módulo construção usina ativado', { fone });
       return;
     }
 
