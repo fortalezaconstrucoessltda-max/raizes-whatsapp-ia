@@ -320,6 +320,13 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
   const resumoEquipe = extrairResumoEquipe(respostaRaw);
   const resposta = limparResposta(respostaRaw);
 
+  // Se chegou mensagem mais nova enquanto processava, descarta esta resposta.
+  // A fila vai processar a mais recente com histórico completo — evita resposta dupla.
+  if (filaEspera.has(fone)) {
+    logger.info('[WEBHOOK] mensagem mais nova na fila — resposta descartada', { fone });
+    return;
+  }
+
   await simularDigitando(fone, resposta);
   await enviarTexto(fone, resposta);
 
