@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { logger } from '../lib/logger.js';
-import { enviarTexto, normalizarFone, simularDigitando, salvarContato } from '../lib/zapi.js';
+import { enviarTexto, normalizarFone, simularDigitando, ativarDigitando, salvarContato } from '../lib/zapi.js';
 import {
   buscarLeadPorFone, criarLeadWhatsApp, registrarMensagem,
   atualizarEtapa, formatarHistorico,
@@ -40,6 +40,28 @@ const alertasDisparados = new Map(); // `${fone}:${etapa}` → true
 
 // Alertas de valor alto já disparados (evita repetir por mensagem)
 const alertasValorAlto = new Set(); // fone → true
+
+// ── Semáforo global de humanização ──────────────────────────────────────────
+// Limita quantos leads são processados ao mesmo tempo e adiciona delay entre
+// cada atendimento — evita o bot parecer máquina em fluxo alto de anúncios.
+const SLOTS_MAXIMOS = 2; // max leads processando em paralelo
+let slotsAtivos = 0;
+const filaGlobal = []; // array de resolve functions aguardando slot
+
+async function aguardarSlotHumano() {
+  if (slotsAtivos < SLOTS_MAXIMOS) { slotsAtivos++; return; }
+  await new Promise(resolve => filaGlobal.push(resolve));
+  slotsAtivos++;
+}
+
+function liberarSlotHumano() {
+  slotsAtivos = Math.max(0, slotsAtivos - 1);
+  if (filaGlobal.length > 0) {
+    // Delay de 6–14s antes de liberar o próximo slot — simula atendente passando pro próximo
+    const delay = 6000 + Math.floor(Math.random() * 8000);
+    setTimeout(() => { const next = filaGlobal.shift(); if (next) next(); }, delay);
+  }
+}
 
 /**
  * Extrai o maior valor monetário mencionado no texto.
@@ -204,7 +226,12 @@ router.post('/', async (req, res) => {
 
     filaProcessando.add(fone);
     try {
-      await processarMensagem(fone, nomeWpp, texto, isAudio);
+      await aguardarSlotHumano();
+      try {
+        await processarMensagem(fone, nomeWpp, texto, isAudio);
+      } finally {
+        liberarSlotHumano();
+      }
     } finally {
       filaProcessando.delete(fone);
       // Se chegou nova mensagem enquanto processava, processa agora
@@ -213,9 +240,10 @@ router.post('/', async (req, res) => {
         filaEspera.delete(fone);
         setImmediate(() => {
           filaProcessando.add(fone);
-          processarMensagem(fone, pendente.nomeWpp, pendente.texto, pendente.isAudio)
+          aguardarSlotHumano()
+            .then(() => processarMensagem(fone, pendente.nomeWpp, pendente.texto, pendente.isAudio))
             .catch(e => logger.error('[WEBHOOK] erro na fila pendente', e.message))
-            .finally(() => filaProcessando.delete(fone));
+            .finally(() => { liberarSlotHumano(); filaProcessando.delete(fone); });
         });
       }
     }
@@ -273,6 +301,14 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
   if (agente === 'closer')         systemPrompt = promptCloser(lead, historico, texto);
   else if (agente === 'consultor') systemPrompt = promptConsultor(lead, historico, texto);
   else                             systemPrompt = promptSDR(lead, historico, texto);
+
+  // Pausa de leitura humanizada: 4–10s antes de responder, como um humano que leu e vai digitar
+  const pausaLeituraMs = 4000 + Math.floor(Math.random() * 6000);
+  logger.debug('[WEBHOOK] pausa de leitura', { fone, ms: pausaLeituraMs });
+  await new Promise(r => setTimeout(r, pausaLeituraMs));
+
+  // Ativa "digitando..." enquanto a IA processa — lead vê o indicador desde o início
+  await ativarDigitando(fone, 25);
 
   const respostaRaw = await chamarClaude(systemPrompt, texto);
   if (!respostaRaw) {
