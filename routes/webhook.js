@@ -38,6 +38,59 @@ const ETAPAS_ALERTA = new Set(['interessado', 'apresentacao_enviada', 'qualifica
 // Controle: evita alertar várias vezes o mesmo lead na mesma etapa
 const alertasDisparados = new Map(); // `${fone}:${etapa}` → true
 
+// Alertas de valor alto já disparados (evita repetir por mensagem)
+const alertasValorAlto = new Set(); // fone → true
+
+/**
+ * Extrai o maior valor monetário mencionado no texto.
+ * Retorna o valor em R$ (number) ou null.
+ */
+function detectarValorAlto(texto) {
+  const t = texto.toLowerCase()
+    .replace(/\./g, '').replace(/,/g, '.');
+
+  // Padrões: "3 milhões", "3milhão", "R$3000000", "500 mil", "R$30.000"
+  const padroes = [
+    // X milhão(ões) / X milhao(es)
+    { re: /(\d+(?:\.\d+)?)\s*milh[aã]o(?:es|ões)?/g, mult: 1_000_000 },
+    // X mil
+    { re: /(\d+(?:\.\d+)?)\s*mil\b/g, mult: 1_000 },
+    // R$ XXXXXXX (sem separador ou já normalizado)
+    { re: /r?\$?\s*(\d{4,}(?:\.\d+)?)/g, mult: 1 },
+  ];
+
+  let maior = 0;
+  for (const { re, mult } of padroes) {
+    let m;
+    while ((m = re.exec(t)) !== null) {
+      const val = parseFloat(m[1]) * mult;
+      if (val > maior) maior = val;
+    }
+  }
+  return maior >= 10_000 ? maior : null;
+}
+
+/**
+ * Detecta objeção de desconfiança / acusação de golpe no texto.
+ */
+function detectarObjecaoGolpe(texto) {
+  return /\b(golpe|fraude|estelionato|bandido|bandidos|enganar|engano|mentira|fake|picareta|roubando|roub[ao]|não confio|nao confio|não acredito|nao acredito|não vou cair|nao vou cair|cuidado com voc[êe]s|aplicar golpe|me enganar|me enganando|desconfio|golpista)\b/i.test(texto);
+}
+
+/**
+ * Gera resposta humanizada de quebra de objeção para acusação de golpe.
+ */
+function respostaQuebraObjecao(nome) {
+  const cumprimento = nome && nome !== 'Desconhecido' ? `${nome.split(' ')[0]}, ` : '';
+  return `${cumprimento}entendo completamente — faz todo sentido desconfiar de qualquer coisa que chega pelo WhatsApp hoje em dia. Golpes existem, e sua cautela fala bem de você.
+
+Vou ser direto: a Raízes do Etanol é uma empresa real. Temos CNPJ ativo, escritura registrada em cartório, contrato de operação e usina física no estado do Pará. Nada disso some se você pesquisar.
+
+Se quiser, posso te passar o CNPJ agora pra você verificar na Receita Federal. E se preferir, pode visitar a usina pessoalmente antes de qualquer decisão — sem compromisso nenhum.
+
+Vou chamar alguém do nosso time pra falar diretamente contigo. Um momento. 🌱`;
+}
+
 router.post('/', async (req, res) => {
   res.status(200).json({ ok: true });
   const payload = req.body;
@@ -119,6 +172,24 @@ router.post('/', async (req, res) => {
       if (process.env.ADMIN_PHONE) {
         await enviarTexto(process.env.ADMIN_PHONE, `🚨 Atendimento humano solicitado\n\nLead: ${nomeWpp || fone}\nFone: ${fone}\nMensagem: "${texto}"`);
       }
+      return;
+    }
+
+    // Objeção de golpe — responde de forma humanizada e escala imediatamente
+    if (detectarObjecaoGolpe(texto)) {
+      const leadGolpe = await buscarLeadPorFone(fone);
+      const nomeGolpe = leadGolpe?.nome && leadGolpe.nome !== 'Desconhecido' ? leadGolpe.nome : nomeWpp;
+      modoHumano.add(fone);
+      if (leadGolpe) await atualizarEtapa(leadGolpe.id, 'reuniao_solicitada', { agente_atual: 'humano', objecao_golpe: true });
+
+      const msgObjecao = respostaQuebraObjecao(nomeGolpe);
+      await simularDigitando(fone, msgObjecao);
+      await enviarTexto(fone, msgObjecao);
+
+      const alerteGolpe = `🚨 *Lead acusou de golpe — ação necessária*\n\nNome: ${nomeGolpe || fone}\nFone: wa.me/${fone}\n\nMensagem:\n"${texto.slice(0, 300)}"\n\n⚠️ IA pausada. Alguém do time precisa assumir o atendimento agora.`;
+      const destGolpe = new Set(getAlertPhones());
+      if (process.env.ADMIN_PHONE) destGolpe.add(process.env.ADMIN_PHONE);
+      for (const dest of destGolpe) await enviarTexto(dest, alerteGolpe).catch(() => {});
       return;
     }
 
@@ -251,6 +322,23 @@ async function processarMensagem(fone, nomeWpp, texto, isAudio) {
       const phones = getAlertPhones();
       phones.forEach(p => enviarTexto(p, msgAlerta).catch(() => {}));
     }
+  }
+
+  // Alerta de valor alto — lead mencionou R$ 10k ou mais
+  const valorAlto = detectarValorAlto(texto);
+  if (valorAlto && !alertasValorAlto.has(fone)) {
+    alertasValorAlto.add(fone);
+    if (alertasValorAlto.size > 500) {
+      const iter = alertasValorAlto.values();
+      for (let i = 0; i < 100; i++) alertasValorAlto.delete(iter.next().value);
+    }
+    const nomeExibir = lead.nome && lead.nome !== 'Desconhecido' ? lead.nome : fone;
+    const valorFmt = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL', maximumFractionDigits: 0 }).format(valorAlto);
+    const msgValor = `💰 *Lead com valor alto — PRIORIDADE*\n\nNome: ${nomeExibir}\nFone: wa.me/${fone}\nValor mencionado: *${valorFmt}*\n\nMensagem:\n"${texto.slice(0, 300)}"\n\n👆 Esse lead merece atenção prioritária.`;
+    const destValor = new Set(getAlertPhones());
+    if (process.env.ADMIN_PHONE) destValor.add(process.env.ADMIN_PHONE);
+    for (const dest of destValor) await enviarTexto(dest, msgValor).catch(() => {});
+    logger.info('[WEBHOOK] alerta valor alto disparado', { fone, valorAlto });
   }
 
   if (resumoEquipe && process.env.ADMIN_PHONE) {
