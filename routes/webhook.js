@@ -100,11 +100,28 @@ function detectarObjecaoGolpe(texto) {
 }
 
 /**
- * Detecta intenção de buscar emprego / trabalho.
+ * Detecta intenção de ser afiliado / captador / tem rede mas não quer aportar.
+ * Dois perfis:
+ *   A) Quer trabalhar, não quer investir
+ *   B) Tem rede de agronegócio / produtores rurais e pode indicar
  */
 function detectarIntencaoEmprego(texto) {
-  return /\b(emprego|trabalho|trabalhar|vaga|vagas|contratando|contrata[çc][aã]o|quero trabalhar|preciso trabalhar|quero ganhar|ganhar dinheiro|me contratar|como trabalhar|oportunidade de trabalho|como participar como|ser afiliado|programa de afiliado|quero ser afiliado|indicar pessoas|como indicar)\b/i.test(texto)
-    && !/\b(aportar|investir|participar|parceiro|r\$|reais)\b/i.test(texto);
+  const t = texto.toLowerCase();
+
+  // Perfil A: quer trabalhar / oportunidade de renda sem aportar
+  const querTrabalho = /\b(emprego|trabalho|trabalhar|vaga|vagas|contratando|quero trabalhar|preciso trabalhar|quero ganhar|ganhar dinheiro|me contratar|como trabalhar|oportunidade de trabalho|ser afiliado|programa de afiliado|quero ser afiliado|indicar pessoas|como indicar|captador|captar clientes|trazer clientes)\b/.test(t);
+
+  // Perfil B: trabalha com agro / tem rede de produtores / tem contatos
+  const perfilAgro = /\b(agroneg[oó]cio|agro|produtor(es)?|fazendeiro|fazenda|rural|pecuari|lavour|grãos|soja|milho|s[uo]inicultura|agricult|cooperativa|revendedor|representante comercial|tenho (clientes|contatos|relacionamento|rede)|trabalho com (produtor|fazendeiro|agro|pessoas))\b/.test(t);
+
+  return querTrabalho || perfilAgro;
+}
+
+/**
+ * Verifica se é perfil de agronegócio — para usar resposta especializada.
+ */
+function isPerfilAgro(texto) {
+  return /\b(agroneg[oó]cio|agro|produtor(es)?|fazendeiro|fazenda|rural|pecuari|lavour|grãos|soja|milho|agricult|cooperativa|revendedor|representante|tenho (clientes|contatos|relacionamento|rede)|trabalho com (produtor|fazendeiro|agro|pessoas))\b/i.test(texto);
 }
 
 /**
@@ -131,6 +148,28 @@ E tem mais: se você trouxer outro captador (afiliado), você ganha *1% adiciona
 Tudo formalizado com contrato de afiliado — você tem garantia por escrito.
 
 Você tem interesse em saber mais sobre como funciona esse programa?`;
+}
+
+/**
+ * Resposta especializada para quem trabalha com agronegócio / tem rede de produtores.
+ */
+function respostaAfiliadoAgro(nome) {
+  const n = nome && nome !== 'Desconhecido' ? nome.split(' ')[0] + ', ' : '';
+  return `${n}que perfil interessante! Quem trabalha com o agronegócio tem exatamente o tipo de rede que faz sentido para o nosso Programa de Afiliados da Raízes do Etanol.
+
+A realidade é que produtores rurais, fazendeiros e pessoas do agro já entendem de operação, de safra, de risco calculado. São exatamente o perfil que mais se interessa pelo nosso projeto de etanol de milho aqui no Pará. E você já tem esse relacionamento construído.
+
+✅ Como funciona pra você:
+Você indica produtores, fazendeiros ou qualquer pessoa do seu círculo para participar da Raízes do Etanol. Quando eles aportam, *você recebe 5% do valor captado* — com contrato de afiliado.
+
+📌 Exemplo:
+Um produtor que você indicou aportou R$200.000 → você ganha R$10.000.
+
+E se você trouxer outros captadores da sua rede, você ganha *1% adicional* sobre tudo que eles captarem também.
+
+Tudo com contrato formal, garantia por escrito, sem burocracia.
+
+Faz sentido pra você? Posso te explicar como funciona o credenciamento de afiliado.`;
 }
 
 /**
@@ -250,15 +289,16 @@ router.post('/', async (req, res) => {
       return;
     }
 
-    // Intenção de emprego / afiliado
+    // Intenção de emprego / afiliado (inclui perfil agronegócio)
     if (detectarIntencaoEmprego(texto)) {
       const leadEmp = await buscarLeadPorFone(fone);
       const nomeEmp = leadEmp?.nome && leadEmp.nome !== 'Desconhecido' ? leadEmp.nome : nomeWpp;
-      const msgEmp = respostaAfiliado(nomeEmp);
+      const ehAgro = isPerfilAgro(texto);
+      const msgEmp = ehAgro ? respostaAfiliadoAgro(nomeEmp) : respostaAfiliado(nomeEmp);
       await simularDigitando(fone, msgEmp);
       await enviarTexto(fone, msgEmp);
-      if (leadEmp) await registrarMensagem(leadEmp.id, 'enviada', msgEmp, { tipo: 'afiliado_detectado' });
-      logger.info('[WEBHOOK] módulo afiliado ativado', { fone });
+      if (leadEmp) await registrarMensagem(leadEmp.id, 'enviada', msgEmp, { tipo: ehAgro ? 'afiliado_agro' : 'afiliado_detectado' });
+      logger.info('[WEBHOOK] módulo afiliado ativado', { fone, perfil: ehAgro ? 'agro' : 'geral' });
       return;
     }
 
